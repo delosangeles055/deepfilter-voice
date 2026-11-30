@@ -14,6 +14,8 @@ use ndarray::Array2;
 use crate::prefilter::{self, Hum, HumMode, Profile, Subtractor};
 
 pub const MODEL_SR: usize = 48_000;
+/// Pre-allocated FIFO size in samples (about 340 ms at 48 kHz).
+pub const FIFO_CAPACITY: usize = 16384;
 
 /// Which DeepFilterNet3 network to run.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -116,8 +118,10 @@ impl Engine {
         let latency = hop + (df.fft_size - df.hop_size) + df.lookahead * hop;
         let mut e = Self {
             hop,
-            in_fifo: VecDeque::with_capacity(hop * 8),
-            out_fifo: VecDeque::with_capacity(hop * 8),
+            // Room for host blocks up to FIFO_CAPACITY - 2 hops without the
+            // audio thread ever reallocating.
+            in_fifo: VecDeque::with_capacity(FIFO_CAPACITY),
+            out_fifo: VecDeque::with_capacity(FIFO_CAPACITY),
             in_frame: Array2::zeros((1, hop)),
             out_frame: Array2::zeros((1, hop)),
             applied: Settings::default(),

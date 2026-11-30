@@ -145,9 +145,12 @@ impl HumNotch {
 pub struct Hum {
     mode: HumMode,
     /// Per harmonic: oscillator (cos, sin), per-sample rotation, weights.
-    osc: Vec<[f64; 2]>,
-    rot: Vec<[f64; 2]>,
-    w: Vec<[f64; 2]>,
+    /// Fixed arrays so processing never allocates; only the first `n` are used.
+    osc: [[f64; 2]; Self::HARMONICS],
+    rot: [[f64; 2]; Self::HARMONICS],
+    w: [[f64; 2]; Self::HARMONICS],
+    /// Number of harmonics in use (those at or below 1 kHz), 0 when off.
+    n: usize,
     /// Frequency correction in Hz applied to the base frequency.
     detune: f64,
     /// Loudness detectors that hum can't fool:
@@ -216,9 +219,10 @@ impl Hum {
     pub fn new() -> Self {
         Self {
             mode: HumMode::Off,
-            osc: Vec::new(),
-            rot: Vec::new(),
-            w: Vec::new(),
+            osc: [[1., 0.]; Self::HARMONICS],
+            rot: [[1., 0.]; Self::HARMONICS],
+            w: [[0., 0.]; Self::HARMONICS],
+            n: 0,
             detune: 0.,
             hp: Biquad64::highpass(1100., Self::SR),
             recent: [0.; 10],
@@ -237,7 +241,7 @@ impl Hum {
 
     fn set_rotations(&mut self) {
         let f0 = self.base();
-        for (k, r) in self.rot.iter_mut().enumerate() {
+        for (k, r) in self.rot[..self.n].iter_mut().enumerate() {
             let step = 2. * std::f64::consts::PI * f0 * (k + 1) as f64 / Self::SR;
             *r = [step.cos(), step.sin()];
         }
@@ -251,9 +255,7 @@ impl Hum {
                 if f0 * k as f32 > 1000. {
                     break;
                 }
-                self.osc.push([1., 0.]);
-                self.rot.push([1., 0.]);
-                self.w.push([0., 0.]);
+                self.n = k;
             }
         }
         self.set_rotations();
@@ -261,7 +263,7 @@ impl Hum {
 
     /// For tests: detune, floor and learned amplitude per harmonic.
     pub fn debug(&self) -> String {
-        let amps: Vec<String> = self.w.iter().map(|w| format!("{:.4}", (w[0] * w[0] + w[1] * w[1]).sqrt())).collect();
+        let amps: Vec<String> = self.w[..self.n].iter().map(|w| format!("{:.4}", (w[0] * w[0] + w[1] * w[1]).sqrt())).collect();
         format!("detune {:+.4} Hz, floors {:.1e}/{:.1e}, hold {}, amps [{}]", self.detune, self.floor_hp, self.floor_avg, self.hold, amps.join(" "))
     }
 
@@ -276,17 +278,18 @@ impl Hum {
         if mode != self.mode {
             self.rebuild(mode);
         }
-        if self.osc.is_empty() {
+        let n_h = self.n;
+        if n_h == 0 {
             return;
         }
 
         // 1. How loud is this hop once the current hum copy is removed?
-        let mut osc = self.osc.clone();
+        let mut osc = self.osc; // copy on the stack
         let (mut p, mut p_hp) = (0., 0.);
         for &s in x.iter() {
             let input = if s.is_finite() { s as f64 } else { 0. };
             let mut est = 0.;
-            for ((o, w), r) in osc.iter_mut().zip(&self.w).zip(&self.rot) {
+            for ((o, w), r) in osc[..n_h].iter_mut().zip(&self.w[..n_h]).zip(&self.rot[..n_h]) {
                 est += w[0] * o[0] + w[1] * o[1];
                 *o = [o[0] * r[0] - o[1] * r[1], o[0] * r[1] + o[1] * r[0]];
             }
@@ -324,16 +327,16 @@ impl Hum {
         };
 
         // 3. Subtract the hum copy; learn only in quiet hops.
-        let before: Vec<(f64, f64)> = self.w.iter().map(Self::phasor).collect();
+        let before: [(f64, f64); Self::HARMONICS] = std::array::from_fn(|k| Self::phasor(&self.w[k]));
         let mu = if learn { Self::MU } else { 0. };
         for s in x.iter_mut() {
             let input = if s.is_finite() { *s as f64 } else { 0. };
             let mut est = 0.;
-            for (o, w) in self.osc.iter().zip(&self.w) {
+            for (o, w) in self.osc[..n_h].iter().zip(&self.w[..n_h]) {
                 est += w[0] * o[0] + w[1] * o[1];
             }
             let e = input - est;
-            for ((o, w), r) in self.osc.iter_mut().zip(self.w.iter_mut()).zip(&self.rot) {
+            for ((o, w), r) in self.osc[..n_h].iter_mut().zip(self.w[..n_h].iter_mut()).zip(&self.rot[..n_h]) {
                 if learn {
                     w[0] += mu * e * o[0];
                     w[1] += mu * e * o[1];
@@ -346,7 +349,7 @@ impl Hum {
         // 4. Track mains drift from the strongest reliably learned harmonic.
         if learn {
             let mut best: Option<(usize, f64)> = None;
-            for (k, w) in self.w.iter().enumerate() {
+            for (k, w) in self.w[..n_h].iter().enumerate() {
                 let pow = 0.5 * (w[0] * w[0] + w[1] * w[1]);
                 if pow > self.floor_avg * 2. && best.map_or(true, |(_, bp)| pow > bp) {
                     best = Some((k, pow));
@@ -371,12 +374,12 @@ impl Hum {
         self.since_renorm += x.len();
         if self.since_renorm >= 4800 {
             self.since_renorm = 0;
-            for o in self.osc.iter_mut() {
+            for o in self.osc[..n_h].iter_mut() {
                 let m = (o[0] * o[0] + o[1] * o[1]).sqrt();
                 *o = if m.is_finite() && m > 0.5 { [o[0] / m, o[1] / m] } else { [1., 0.] };
             }
         }
-        if self.w.iter().any(|w| !w[0].is_finite() || !w[1].is_finite()) || !self.detune.is_finite() {
+        if self.w[..n_h].iter().any(|w| !w[0].is_finite() || !w[1].is_finite()) || !self.detune.is_finite() {
             let m = self.mode;
             self.rebuild(m);
         }
@@ -466,6 +469,11 @@ pub struct Subtractor {
     scratch_f: Vec<Complex32>,
     scratch_i: Vec<Complex32>,
     gains: Vec<f32>,
+    /// Mean noise power per bin, copied from the profile whenever it's
+    /// available. Used when the shared profile is busy (another thread holds
+    /// it), so a missed lock never lets a hop of noise through.
+    noise: Vec<f32>,
+    noise_ok: bool,
     fft: Arc<dyn RealToComplex<f32>>,
     ifft: Arc<dyn ComplexToReal<f32>>,
 }
@@ -489,6 +497,8 @@ impl Subtractor {
             scratch_f: fft.make_scratch_vec(),
             scratch_i: ifft.make_scratch_vec(),
             gains: vec![1.; BINS],
+            noise: vec![0.; BINS],
+            noise_ok: false,
             fft,
             ifft,
         }
@@ -498,11 +508,13 @@ impl Subtractor {
         self.frame.iter_mut().for_each(|v| *v = 0.);
         self.ola.iter_mut().for_each(|v| *v = 0.);
         self.gains.iter_mut().for_each(|v| *v = 1.);
+        self.noise_ok = false;
     }
 
     /// `hop` is replaced in place by the processed (delayed) hop.
     /// `strength` 0..1. While `learn` is set, the hop's spectrum is added to
-    /// `profile`.
+    /// `profile`. `None` means the profile is unavailable right now: the last
+    /// copy is used.
     pub fn process_hop(&mut self, hop: &mut [f32], strength: f32, profile: Option<&mut Profile>, learn: bool) {
         debug_assert_eq!(hop.len(), HOP);
         self.frame.copy_within(HOP.., 0);
@@ -514,30 +526,40 @@ impl Subtractor {
             return;
         }
 
-        match profile {
-            Some(p) if learn => {
+        if learn {
+            if let Some(p) = profile {
                 for (s, c) in p.sum.iter_mut().zip(&self.spec) {
                     *s += c.norm_sqr();
                 }
                 p.frames = p.frames.saturating_add(1);
-                // Leave audio untouched while learning.
-                self.gains.iter_mut().for_each(|g| *g = 1.);
             }
-            Some(p) if strength > 0. && p.is_usable() => {
+            // Leave audio untouched while learning.
+            self.gains.iter_mut().for_each(|g| *g = 1.);
+        } else {
+            if let Some(p) = profile {
+                self.noise_ok = p.is_usable();
+                if self.noise_ok {
+                    let inv = 1. / p.frames as f32;
+                    for (n, &s) in self.noise.iter_mut().zip(&p.sum) {
+                        *n = s * inv;
+                    }
+                }
+            }
+            if strength > 0. && self.noise_ok {
                 // Over-subtraction factor and gain floor grow with strength:
                 // at 100% noise is subtracted 2x and bins may drop by up to 24 dB.
                 let over = 2. * strength;
                 let floor = 10f32.powf(-24. * strength / 20.);
-                let inv = 1. / p.frames as f32;
                 for (k, (g, c)) in self.gains.iter_mut().zip(&self.spec).enumerate() {
-                    let noise = p.sum[k] * inv;
+                    let noise = self.noise[k];
                     let power = c.norm_sqr().max(1e-20);
                     let raw = (1. - over * noise / power).max(floor);
                     // Fast attack, slow release: limits "musical noise" chirps.
                     *g = if raw < *g { 0.5 * *g + 0.5 * raw } else { 0.8 * *g + 0.2 * raw };
                 }
+            } else {
+                self.gains.iter_mut().for_each(|g| *g = 1.);
             }
-            _ => self.gains.iter_mut().for_each(|g| *g = 1.),
         }
         // Light smoothing across neighbouring bins, also against musical noise.
         let g = &self.gains;

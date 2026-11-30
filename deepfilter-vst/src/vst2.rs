@@ -12,6 +12,9 @@
 //!   Equalizer APO editor) never load a model at all.
 //! - effEditGetRect always returns a valid rectangle: Equalizer APO's editor
 //!   uses it without checking.
+//! - The audio callback never waits: it only `try_lock`s (and passes audio
+//!   through if the state is busy), and leaves file I/O and logging to the
+//!   background worker in `log`.
 
 use std::ffi::{c_char, c_void, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -21,8 +24,8 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
 
 use crate::editor;
-use crate::engine::{Engine, Model, MODEL_SR};
-use crate::log::dlog;
+use crate::engine::{Engine, Model, FIFO_CAPACITY, MODEL_SR};
+use crate::log::{self as worker, dlog, Job};
 use crate::prefilter::Profile;
 use crate::{default_normalized, model_from, param_text, settings_from, N_PARAMS, P_LEARN, SPECS};
 
@@ -34,6 +37,8 @@ static PROFILE: Mutex<Option<Profile>> = Mutex::new(None);
 /// settings change doesn't mean another second of uncleaned audio.
 static POOL: Mutex<Vec<SendEngine>> = Mutex::new(Vec::new());
 const POOL_MAX: usize = 2;
+/// Serializes writes of the profile file (worker and effClose may both save).
+static SAVE_IO: Mutex<()> = Mutex::new(());
 
 pub type HostCallback = extern "C" fn(*mut AEffect, i32, i32, isize, *mut c_void, f32) -> isize;
 type DispatcherFn = extern "C" fn(*mut AEffect, i32, i32, isize, *mut c_void, f32) -> isize;
@@ -121,7 +126,8 @@ struct Dsp {
 impl Drop for Dsp {
     fn drop(&mut self) {
         if self.was_learning {
-            save_profile("instance closed while learning");
+            // effClose runs on the host's control thread, so save right away.
+            save_profile_now("instance closed while learning");
         }
         if let Some(e) = self.engine.take() {
             if let Ok(mut pool) = POOL.lock() {
@@ -133,13 +139,35 @@ impl Drop for Dsp {
     }
 }
 
-fn save_profile(why: &str) {
-    if let Ok(p) = PROFILE.lock() {
-        if let Some(p) = p.as_ref() {
-            match p.save() {
-                Ok(()) => dlog!("noise profile saved ({why}): {:.1} s of noise", p.seconds()),
-                Err(e) => dlog!("could not save noise profile to {}: {e}", Profile::path().display()),
+/// Write the shared profile to disk. Not for the audio thread. The profile is
+/// copied first, so PROFILE is never held during file I/O.
+pub(crate) fn save_profile_now(why: &str) {
+    let snapshot = match PROFILE.lock() {
+        Ok(p) => p.clone(),
+        Err(_) => return,
+    };
+    let Some(p) = snapshot else { return };
+    let _io = SAVE_IO.lock();
+    match p.save() {
+        Ok(()) => dlog!("noise profile saved ({why}): {:.1} s of noise", p.seconds()),
+        Err(e) => dlog!("could not save noise profile to {}: {e}", Profile::path().display()),
+    }
+}
+
+/// Load the profile from disk unless one is already in memory. Not for the
+/// audio thread; PROFILE is not held while the file is read.
+pub(crate) fn load_profile_now() {
+    if PROFILE.lock().map(|p| p.is_some()).unwrap_or(true) {
+        return;
+    }
+    let loaded = Profile::load();
+    if let Ok(mut p) = PROFILE.lock() {
+        if p.is_none() {
+            match loaded.as_ref() {
+                Some(pr) => dlog!("noise profile loaded: {:.1} s of noise", pr.seconds()),
+                None => dlog!("no saved noise profile found"),
             }
+            *p = loaded;
         }
     }
 }
@@ -149,11 +177,9 @@ fn learn_status(learning: bool) -> String {
     if learning {
         return "Learning".into();
     }
-    let secs = PROFILE
-        .lock()
-        .ok()
-        .and_then(|p| p.as_ref().map(|p| p.seconds()))
-        .or_else(|| Profile::load().map(|p| p.seconds()));
+    // Separate statements so the lock is released before the file is read.
+    let in_memory = PROFILE.lock().ok().and_then(|p| p.as_ref().map(|p| p.seconds()));
+    let secs = in_memory.or_else(|| Profile::load().map(|p| p.seconds()));
     match secs {
         Some(s) if s >= 0.5 => format!("Off ({s:.0} s)"),
         Some(_) => "Off (too short)".into(),
@@ -207,7 +233,7 @@ impl Dsp {
                     // SAFETY: effect is the leaked AEffect this state belongs to.
                     unsafe { (*effect).initial_delay = e.latency as i32 };
                     if let Some(old) = self.engine.replace(e) {
-                        if let Ok(mut pool) = POOL.lock() {
+                        if let Ok(mut pool) = POOL.try_lock() {
                             if pool.len() < POOL_MAX {
                                 pool.push(SendEngine(old));
                             }
@@ -238,16 +264,22 @@ impl Dsp {
         }
         // A model left by a closed instance (Equalizer APO recreates the plugin
         // on every settings change) can be used right away.
-        if let Ok(mut pool) = POOL.lock() {
-            if let Some(i) = pool.iter().position(|e| e.0.model == want) {
-                let SendEngine(mut e) = pool.swap_remove(i);
-                e.reset_buffers();
-                dlog!("reusing loaded {} model", want.name());
-                if let Some(old) = self.engine.replace(e) {
-                    pool.push(SendEngine(old));
+        // try_lock: this may run on the audio thread. If the pool is busy,
+        // try again on the next block rather than wait.
+        match POOL.try_lock() {
+            Ok(mut pool) => {
+                if let Some(i) = pool.iter().position(|e| e.0.model == want) {
+                    let SendEngine(mut e) = pool.swap_remove(i);
+                    e.reset_buffers();
+                    dlog!("reusing loaded {} model", want.name());
+                    if let Some(old) = self.engine.replace(e) {
+                        pool.push(SendEngine(old));
+                    }
+                    return;
                 }
-                return;
             }
+            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::Poisoned(_)) => {}
         }
         dlog!("loading {} model in the background", want.name());
         let (tx, rx) = channel();
@@ -383,6 +415,8 @@ unsafe fn dispatch(effect: *mut AEffect, op: i32, index: i32, value: isize, ptr:
         12 => {
             // effMainsChanged: value 1 = resume. Start loading the model now.
             if value != 0 {
+                // Read the noise profile file here, not on the audio thread.
+                load_profile_now();
                 if let Ok(mut d) = st.dsp.lock() {
                     if (d.sample_rate - MODEL_SR as f32).abs() < 1. {
                         d.update_engine(model_from(&st.norm()), effect);
@@ -424,8 +458,9 @@ unsafe fn run(effect: *mut AEffect, inputs: *const *const f32, outputs: *const *
     let n_in = if inputs.is_null() { 0 } else { (*effect).num_inputs.max(0) as usize };
     let n_out = (*effect).num_outputs.max(0) as usize;
 
-    let Some(st) = state(effect) else {
-        // Closed instance: pass through if we can, else silence.
+    // Closed instance, or state busy on another thread: pass through if we
+    // can, else silence. Never wait on the audio thread.
+    let pass_through = || {
         for c in 0..n_out {
             let o = *outputs.add(c);
             if o.is_null() {
@@ -438,9 +473,9 @@ unsafe fn run(effect: *mut AEffect, inputs: *const *const f32, outputs: *const *
                 ptr::copy(i, o, n);
             }
         }
-        return;
     };
-    let Ok(mut d) = st.dsp.lock() else { return };
+    let Some(st) = state(effect) else { return pass_through() };
+    let Ok(mut d) = st.dsp.try_lock() else { return pass_through() };
     let d = &mut *d;
 
     // Read all inputs first: hosts may pass the same buffers for input and output.
@@ -473,33 +508,36 @@ unsafe fn run(effect: *mut AEffect, inputs: *const *const f32, outputs: *const *
 
     // Noise Learn bookkeeping: switching it on starts a fresh profile,
     // switching it off (or closing while on) saves it for later instances.
+    // Disk I/O is queued for the worker thread, never done here.
     if settings.noise_learn && !d.was_learning {
-        if let Ok(mut p) = PROFILE.lock() {
-            *p = Some(Profile::new());
+        // If another thread holds the profile, start on the next block.
+        if let Ok(mut p) = PROFILE.try_lock() {
+            match p.as_mut() {
+                Some(pr) => {
+                    // Reuse the existing buffer: no allocation.
+                    pr.sum.iter_mut().for_each(|v| *v = 0.);
+                    pr.frames = 0;
+                }
+                None => *p = Some(Profile::new()),
+            }
+            drop(p);
+            dlog!("noise learning started");
+            d.samples_since_save = 0;
+            d.was_learning = true;
         }
-        dlog!("noise learning started");
-        d.samples_since_save = 0;
     } else if !settings.noise_learn && d.was_learning {
-        save_profile("learning switched off");
+        worker::request_save("learning switched off");
+        d.was_learning = false;
     }
-    d.was_learning = settings.noise_learn;
-    if settings.noise_learn {
+    if d.was_learning {
         d.samples_since_save += n;
         if d.samples_since_save >= MODEL_SR / 2 {
             d.samples_since_save = 0;
-            save_profile("while learning");
+            worker::request_save("while learning");
         }
     } else if settings.noise_strength > 0. && !d.profile_load_tried {
-        d.profile_load_tried = true;
-        if let Ok(mut p) = PROFILE.lock() {
-            if p.is_none() {
-                *p = Profile::load();
-                match p.as_ref() {
-                    Some(pr) => dlog!("noise profile loaded: {:.1} s of noise", pr.seconds()),
-                    None => dlog!("Noise Subtract is on but no noise profile has been learned yet"),
-                }
-            }
-        }
+        // Normally already loaded at resume; this covers hosts that skip it.
+        d.profile_load_tried = worker::send(Job::LoadProfile);
     }
 
     let active = (d.sample_rate - MODEL_SR as f32).abs() < 1.;
@@ -516,7 +554,8 @@ unsafe fn run(effect: *mut AEffect, inputs: *const *const f32, outputs: *const *
                 (*effect).initial_delay = lat;
             }
             let (mi, mo) = (&d.mono_in, &mut d.mono_out);
-            let mut guard = if settings.uses_subtractor() { PROFILE.lock().ok() } else { None };
+            // Busy profile: the subtractor uses its own last copy for this block.
+            let mut guard = if settings.uses_subtractor() { PROFILE.try_lock().ok() } else { None };
             let profile = guard.as_mut().and_then(|g| g.as_mut());
             match catch_unwind(AssertUnwindSafe(|| e.process(mi, mo, &settings, profile))) {
                 Ok(Ok(())) => cleaned = true,
@@ -571,6 +610,7 @@ extern "C" fn get_parameter(effect: *mut AEffect, index: i32) -> f32 {
 #[no_mangle]
 pub extern "C" fn VSTPluginMain(host: Option<HostCallback>) -> *mut AEffect {
     catch_unwind(|| {
+        worker::start();
         dlog!("VSTPluginMain (host callback {})", if host.is_some() { "set" } else { "null" });
         let effect = Box::into_raw(Box::new(AEffect {
             magic: MAGIC,
@@ -607,8 +647,8 @@ pub extern "C" fn VSTPluginMain(host: Option<HostCallback>) -> *mut AEffect {
                 loading: None,
                 failed: None,
                 sample_rate: MODEL_SR as f32,
-                mono_in: Vec::with_capacity(8192),
-                mono_out: Vec::with_capacity(8192),
+                mono_in: Vec::with_capacity(FIFO_CAPACITY),
+                mono_out: Vec::with_capacity(FIFO_CAPACITY),
                 logged_first_process: false,
                 was_learning: false,
                 samples_since_save: 0,
