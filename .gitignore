@@ -1,0 +1,27 @@
+# Local toolchain kept inside the project folder (Rust ~2 GB, llvm-mingw ~800 MB)
+/rust/
+/tools/
+
+# Build output
+/target/
+/dist/
+*.dll
+*.exe
+*.pdb
+
+# Test audio and results (generated, or copied from DeepFilterNet's assets)
+*.wav
+*.bmp
+/test/*.png
+__pycache__/
+*.pyc
+
+# Plugin logs / learned noise profiles, if ever copied here
+*.log
+noise_profile.bin
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

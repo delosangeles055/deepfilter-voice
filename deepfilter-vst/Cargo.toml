@@ -1,0 +1,30 @@
+[package]
+name = "deepfilter-vst"
+version = "0.1.0"
+edition = "2021"
+license = "MIT/Apache-2.0"
+description = "DeepFilterNet3 (low latency) noise suppression as a VST2 plugin for Equalizer APO and other hosts"
+
+[lib]
+name = "deepfilter_vst"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+deep_filter = { path = "../DeepFilterNet/libDF", default-features = false, features = [
+  "tract",
+] }
+ndarray = "0.15"
+realfft = "3"
+
+[dev-dependencies]
+hound = "3.5"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = false
+strip = true
+# Keep unwinding so a panic inside the audio callback can be caught and turned
+# into pass-through instead of taking down the Windows audio engine.
+panic = "unwind"
