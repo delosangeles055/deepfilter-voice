@@ -71,7 +71,9 @@ speech by less than −55 dB, which is inaudible.
    one is published.
 2. Open the Equalizer APO **Configuration Editor**, choose your microphone as the
    device, then **+ → Plugins → VST plugin** and pick `DeepFilterVoice.dll`.
-   Optionally put a high-pass filter (80–100 Hz) above it.
+   Put an **80 Hz high-pass filter** above it: add a filter, set its type to
+   high pass and its frequency to 80 Hz. In a config file that's the line
+   `Filter: ON HP Fc 80 Hz`. See below for why.
 3. Turn off any other noise suppressor on the same device.
 4. Restart the audio engine so it loads the plugin: run
    `Restart-Service audiosrv -Force` in an admin PowerShell, or reboot.
@@ -79,6 +81,30 @@ speech by less than −55 dB, which is inaudible.
 
 For about 1 second after the audio starts, or after switching **Model**, your
 mic passes through uncleaned while the model loads.
+
+### Why the 80 Hz high-pass helps
+
+Keyboard and mouse taps shake the desk, and the mic picks that up as a low
+thump under 80 Hz. To DeepFilterNet that thump looks enough like a voice that
+some of the tap gets through. A high-pass in front removes the thump, so the
+network and Pause Cleanup treat the tap as noise. Voices have almost nothing
+that low, so you won't hear a difference in your voice.
+
+On a recording of typing and mouse clicks between sentences (Quality model,
+Post Filter 0.02, Pause Cleanup 24 dB):
+
+| | Without high-pass | With 80 Hz high-pass |
+|---|---|---|
+| Typing in pauses, average | −84.5 dBFS | −111 dBFS |
+| Loudest tap in a pause | −64 dBFS | −87 dBFS |
+| Speech level | | about 0.5 dB lower |
+
+The order matters: the high-pass has to come **before** the plugin. A
+high-pass after it doesn't help with taps.
+
+Taps made *while you talk* are harder. DeepFilter Voice reduces them, but you
+can still hear some. A mic closer to your mouth, pointed away from the
+keyboard, or a desk mat helps more than any setting.
 
 ### Settings
 
