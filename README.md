@@ -25,6 +25,10 @@ DeepFilterNet has no Windows VST2 build of its own.
 - **Noise Learn + Noise Subtract**: spectral subtraction against a learned noise
   profile, like ReaFIR's Subtract mode. The profile is saved, so it survives
   Equalizer APO recreating the plugin and Windows restarts.
+- **Pause Cleanup**: a gentle expander after DeepFilterNet that pushes the
+  faint leftover (keyboard, mouse, room) between sentences further down. Its
+  threshold follows your own speech level, and it holds open after speech so
+  soft word endings aren't clipped. No added delay.
 - **Settings window** with one slider per setting, which Equalizer APO's "Open
   panel" button opens.
 - **Made to survive real hosts**:
@@ -89,6 +93,7 @@ mic passes through uncleaned while the model loads.
 | Hum Remover | Off / 50 Hz / 60 Hz. Leave ~1 s of quiet after switching it on so it can lock on. | Off |
 | Noise Learn | Switch on, stay quiet 3–5 s, switch off. Shows how much noise was learned. | Off |
 | Noise Subtract | Strength of the learned-noise subtraction. DeepFilterNet already removes steady hiss, so use 10–30% only if hiss is still audible. Adds 10 ms of delay while on. | Off |
+| Pause Cleanup | Maximum extra cut (dB) for leftover noise between sentences, such as typing. 18–24 dB is a good start. Speech is left alone: the threshold sits 25 dB under your speech level and holds open 150 ms after you speak. | Off |
 
 ### Troubleshooting
 

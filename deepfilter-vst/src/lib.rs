@@ -8,6 +8,7 @@
 //! to every output channel. USB/headset mics appear in Windows as 2 identical
 //! channels, so this halves CPU use compared with cleaning each channel.
 
+mod cleanup;
 pub mod engine;
 mod editor;
 mod log;
@@ -17,11 +18,12 @@ mod vst2;
 use engine::{Model, Settings};
 use prefilter::HumMode;
 
-pub const N_PARAMS: usize = 10;
+pub const N_PARAMS: usize = 11;
 pub const P_MODEL: usize = 6;
 pub const P_HUM: usize = 7;
 pub const P_LEARN: usize = 8;
 pub const P_SUB: usize = 9;
+pub const P_CLEAN: usize = 10;
 
 pub struct ParamSpec {
     pub name: &'static str,
@@ -42,6 +44,7 @@ pub const SPECS: [ParamSpec; N_PARAMS] = [
     ParamSpec { name: "Hum Remover", label: "", min: 0., max: 1., default: 0. },
     ParamSpec { name: "Noise Learn", label: "", min: 0., max: 1., default: 0. },
     ParamSpec { name: "Noise Subtract", label: "%", min: 0., max: 100., default: 0. },
+    ParamSpec { name: "Pause Cleanup", label: "dB", min: 0., max: 30., default: 0. },
 ];
 
 /// Slider steps in the settings window for each parameter.
@@ -50,6 +53,7 @@ pub fn param_steps(i: usize) -> i32 {
         P_MODEL | P_LEARN => 1,
         P_HUM => 2,
         P_SUB => 20, // 5% steps
+        P_CLEAN => 30, // 1 dB steps
         0 => 94,     // 6..100 dB in 1 dB steps
         1 => 50,     // 0..0.05 in 0.001 steps
         2..=4 => 50, // -15..35 dB in 1 dB steps
@@ -97,6 +101,7 @@ pub fn settings_from(norm: &[f32; N_PARAMS]) -> Settings {
         noise_strength: (norm[P_SUB].clamp(0., 1.) * 20.).round() / 20.,
         noise_learn: norm[P_LEARN] >= 0.5,
         hum: hum_from(norm),
+        cleanup_db: plain(norm, P_CLEAN).round(),
     }
 }
 
@@ -116,6 +121,8 @@ pub fn param_text(norm: &[f32; N_PARAMS], i: usize) -> String {
         P_LEARN => if norm[P_LEARN] >= 0.5 { "Learning" } else { "Off" }.into(),
         P_SUB if v < 2.5 => "Off".into(),
         P_SUB => format!("{:.0}", (v / 5.).round() * 5.),
+        P_CLEAN if v.round() < 1. => "Off".into(),
+        P_CLEAN => format!("{:.0}", v.round()),
         _ => format!("{v:.2}"),
     }
 }

@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 use df::tract::{DfParams, DfTract, RuntimeParams};
 use ndarray::Array2;
 
+use crate::cleanup::Cleanup;
 use crate::prefilter::{self, Hum, HumMode, Profile, Subtractor};
 
 pub const MODEL_SR: usize = 48_000;
@@ -59,6 +60,8 @@ pub struct Settings {
     /// Add incoming audio to the noise profile (only while you're quiet).
     pub noise_learn: bool,
     pub hum: HumMode,
+    /// Pause Cleanup maximum cut in dB, 0 = off.
+    pub cleanup_db: f32,
 }
 
 impl Settings {
@@ -84,6 +87,7 @@ impl Default for Settings {
             noise_strength: 0.,
             noise_learn: false,
             hum: HumMode::Off,
+            cleanup_db: 0.,
         }
     }
 }
@@ -102,6 +106,7 @@ pub struct Engine {
     sub: Subtractor,
     sub_active: bool,
     hum: Hum,
+    cleanup: Cleanup,
 }
 
 impl Engine {
@@ -131,6 +136,7 @@ impl Engine {
             sub: Subtractor::new(),
             sub_active: false,
             hum: Hum::new(),
+            cleanup: Cleanup::new(),
         };
         if hop != prefilter::HOP {
             return Err(format!("unexpected model hop size {hop}"));
@@ -153,6 +159,7 @@ impl Engine {
         self.out_fifo.clear();
         self.out_fifo.extend(std::iter::repeat(0.).take(self.hop));
         self.sub.reset();
+        self.cleanup.reset();
     }
 
     fn apply(&mut self, s: &Settings) {
@@ -204,6 +211,10 @@ impl Engine {
             self.df
                 .process(self.in_frame.view(), self.out_frame.view_mut())
                 .map_err(|e| e.to_string())?;
+            if let Some(hop) = self.out_frame.as_slice_mut() {
+                // After the network, so it only sees what DeepFilterNet left.
+                self.cleanup.process_hop(hop, s.cleanup_db);
+            }
             self.out_fifo.extend(self.out_frame.iter().copied());
         }
         let g = s.out_gain;

@@ -25,3 +25,6 @@ noise_profile.bin
 .idea/
 Thumbs.db
 desktop.ini
+
+# Model comparisons (downloaded models, venvs, renders)
+/eval/
